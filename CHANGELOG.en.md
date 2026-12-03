@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.5] - 2026-12-03
+
+- The file list selects by range: drag, Shift-click or Ctrl-click to select a span. A Shift-click on a checkbox selects the span from the anchor to that row and toggles it in one go; Space or any checkbox inside the selection toggles the whole span, and a checkbox outside it toggles only its row.
+- Fixed: clicking a checkbox threw the list back to the top and lost the current row. Only the rows that changed are repainted, and a rebuild (switching the filter, rewriting the list in text mode) restores the current row, the selected rows and the scroll offset by id; a different folder still starts at the top.
+- Fixed: clicking a checkbox left the current row somewhere else. The checkbox column's delegate inherited an `editorEvent` that swallows the press on the check indicator, so the view never moved its current row to the clicked one.
+- Fixed: the select-all checkbox only responded on its left portion; the whole control toggles now.
+- Fixed: select-all was slow with 800+ files. Selection was applied row by row and rebuilt the whole row list each time (quadratic); it is one pass over the ids now, and the per-row repaints are coalesced into one per changed run, so a select-all repaints the list once (measured 80 ms → 1 ms on 800 rows).
+- Fixed: the vim cursor row is only re-asserted as the current row when it really moves, so clicking a checkbox or typing in a rule field no longer drags the highlight back to the first row.
+
 ## [0.5.2] - 2026-11-19
 
 - The packaged READMEs follow this version: the install links point at the current release, the source section names the current tag, and the release record lists 0.5.1. The code is the same as 0.5.1.
