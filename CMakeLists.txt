@@ -221,6 +221,19 @@ if(RENAME_BUILD_QT)
     endif()
     add_test(NAME vim_window COMMAND vim_window_tests)
 
+    # ---- preview table tests (Qt only) ---------------------------------------
+    # The table's own regressions: a republished row must not reset the model
+    # (a reset is what threw the list back to the top on every checkbox click),
+    # and a range selection has to be checkable in one action.
+    add_executable(preview_table_tests tests/test_preview_table.cpp)
+    target_link_libraries(preview_table_tests PRIVATE rename_widgets Qt6::Core Qt6::Gui Qt6::Widgets)
+    set_target_properties(preview_table_tests PROPERTIES AUTOMOC ON)
+    if(MSVC)
+        target_compile_options(preview_table_tests PRIVATE /utf-8 /W4 /permissive-)
+        set_target_properties(preview_table_tests PROPERTIES MSVC_RUNTIME_LIBRARY "${RENAME_CRT}")
+    endif()
+    add_test(NAME preview_table COMMAND preview_table_tests)
+
     # ---- standalone window wrapper (local verification only) ----------------
     # Not shipped: plugin.json names rename.exe, and only one program may be
     # runtime.program. This executable exists so the window can be opened and

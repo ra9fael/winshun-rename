@@ -102,6 +102,9 @@ private:
     rename_qml::Bridge* m_bridge = nullptr;
     VimTextFilter* m_vim = nullptr;
     int m_vimLine = 0;
+    // Last line the table highlight was actually moved to; a republish with the
+    // same line must not reset the row the user is working on.
+    int m_appliedVimLine = -1;
 
     Theme* m_theme = nullptr;
 

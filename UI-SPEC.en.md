@@ -63,6 +63,8 @@ Three orthogonal dimensions:
 | Visibility | determined by the filter | what is shown |
 | Selection | checkbox | whether it executes |
 
+Rows select as a range: drag, Shift-click or Ctrl-click to select a span. A Shift-click on a checkbox selects the span from the anchor to that row and toggles it in one go; Space or any checkbox inside the selection toggles the whole span, and a checkbox outside it toggles only its row. Toggling checkboxes or editing a rule neither moves the list's scroll position nor takes the current row away from where the click put it, and a rebuild (switching the filter, rewriting the list in text mode) restores the current row, the selected rows and the scroll offset by id.
+
 Clicking headers cycles filters: `All` → `Selected` → `Applicable` → `To rename` → `All`. Filtering changes visible rows only and **never the input set**.
 
 The sort menu names the active basis; rule execution order and counter order are identified explicitly.

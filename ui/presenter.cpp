@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <string>
+#include <unordered_set>
 
 namespace rename_ui {
 
@@ -278,21 +279,32 @@ void Presenter::RefreshRows()
     }
 }
 
-void Presenter::SetRowSelected(const std::string& id, bool selected)
+void Presenter::SetRowsSelected(const std::vector<std::string>& ids, bool selected)
 {
+    // A range toggle (Shift-click, Space on a selection, the select-all box) hands
+    // over every row at once. Doing it per row meant rebuilding the whole row list
+    // once per row — 800 rows made that quadratic, and the window froze.
+    if (ids.empty())
+        return;
+    const std::unordered_set<std::string> wanted(ids.begin(), ids.end());
     for (Row& row : m_rows)
     {
-        if (row.id == id)
+        if (wanted.contains(row.id))
             row.selected = selected;
     }
     for (rename_core::PlanItem& item : m_plan.items)
     {
-        if (item.id == id)
+        if (wanted.contains(item.id))
             item.selected = selected;
     }
     if (m_mode == Mode::Text)
         m_buffer = FormatOilBuffer(m_oilTable, &m_plan.items);
     RefreshRows();
+}
+
+void Presenter::SetRowSelected(const std::string& id, bool selected)
+{
+    SetRowsSelected(std::vector<std::string>{id}, selected);
 }
 
 bool Presenter::RestorePendingDelete(const std::string& id)
@@ -403,8 +415,11 @@ bool Presenter::RevertAllEdits()
 
 void Presenter::SelectAllVisible(bool selected)
 {
+    std::vector<std::string> ids;
+    ids.reserve(m_rows.size());
     for (const Row& visible : VisibleRows())
-        SetRowSelected(visible.id, selected);
+        ids.push_back(visible.id);
+    SetRowsSelected(ids, selected);
 }
 
 void Presenter::SetFilter(Filter filter)

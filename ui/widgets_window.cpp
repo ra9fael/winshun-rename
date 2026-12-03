@@ -29,6 +29,7 @@
 #include <QLineEdit>
 #include <QMainWindow>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -54,7 +55,9 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cstdio>
+#include <functional>
 
 #ifdef Q_OS_WIN
 #include <dwmapi.h>
@@ -171,6 +174,12 @@ public:
     }
 
 protected:
+    // QCheckBox hit-tests the style's indicator rect, which Fusion lays out at
+    // the widget's left edge, while paintEvent draws the box centred. The two
+    // disagreed by half the widget: a click on the right half of the drawn box
+    // did nothing. The whole control is the target.
+    bool hitButton(const QPoint& pos) const override { return rect().contains(pos); }
+
     void paintEvent(QPaintEvent*) override
     {
         if (!m_theme)
@@ -307,30 +316,16 @@ public:
         painter->restore();
     }
 
-    bool editorEvent(QEvent* event, QAbstractItemModel* model,
-                     const QStyleOptionViewItem& option, const QModelIndex& index) override
+    // A checkbox click belongs to PreviewTable, which turns it into one toggle over
+    // the whole selected range; a delegate only ever sees its own cell, so it could
+    // not tell a range from a row. Inheriting the base handler is not the same as
+    // having none: QStyledItemDelegate::editorEvent returns true for a press inside
+    // the check indicator, and a consumed press means QAbstractItemView never sets
+    // the current row — the list highlight stayed behind and read as a reset.
+    bool editorEvent(QEvent*, QAbstractItemModel*, const QStyleOptionViewItem&,
+                     const QModelIndex&) override
     {
-        if (!index.isValid() || !model || index.column() != 0)
-            return false;
-        if (event->type() == QEvent::MouseButtonRelease)
-        {
-            const auto* mouse = static_cast<QMouseEvent*>(event);
-            if (option.rect.contains(mouse->position().toPoint()))
-            {
-                const bool checked = index.data(Qt::CheckStateRole).toInt() == Qt::Checked;
-                return model->setData(index, checked ? Qt::Unchecked : Qt::Checked, Qt::CheckStateRole);
-            }
-        }
-        if (event->type() == QEvent::KeyPress)
-        {
-            const auto* key = static_cast<QKeyEvent*>(event);
-            if (key->key() == Qt::Key_Space)
-            {
-                const bool checked = index.data(Qt::CheckStateRole).toInt() == Qt::Checked;
-                return model->setData(index, checked ? Qt::Unchecked : Qt::Checked, Qt::CheckStateRole);
-            }
-        }
-        return QStyledItemDelegate::editorEvent(event, model, option, index);
+        return false;
     }
 
 private:
@@ -509,6 +504,248 @@ public:
 
 private:
     const Theme* m_theme = nullptr;
+};
+
+// The preview table. Rows select as a range (drag, Shift-click or Ctrl-click);
+// Space — or one click on any checkbox inside that range — toggles the whole
+// range, and a checkbox click outside it toggles just that row.
+//
+// Two things the plain QTableView gets wrong here:
+//   * A model reset (switching the filter drops rows; the text buffer is rewritten
+//     row by row) clears the current index and throws the view back to the top.
+//     The current row, the selected rows and the scroll position are captured by
+//     id before the reset and put back after it.
+//   * Shift-click extends from an anchor that QAbstractItemView keeps internally,
+//     but it only moves that anchor when the *platform* keyboard state reports
+//     Shift (currentChanged() calls selectionCommand(index, nullptr)), not when a
+//     Shift modifier arrives on the event. The anchor is tracked here instead, so
+//     Shift-click on a checkbox extends and toggles the range the user asked for.
+class PreviewTable : public QTableView
+{
+public:
+    using QTableView::QTableView;
+
+    // rows → checked, one call for a whole range so the bridge republishes the
+    // table once instead of once per row.
+    std::function<void(const QList<int>& rows, bool checked)> toggleRows;
+
+    void setModel(QAbstractItemModel* model) override
+    {
+        if (m_aboutToReset)
+            disconnect(m_aboutToReset);
+        if (m_reset)
+            disconnect(m_reset);
+        QTableView::setModel(model);
+        if (model)
+        {
+            m_aboutToReset = connect(model, &QAbstractItemModel::modelAboutToBeReset,
+                                     this, [this] { RememberPlace(); });
+            m_reset = connect(model, &QAbstractItemModel::modelReset,
+                              this, [this] { RestorePlace(); });
+        }
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        if (event->key() == Qt::Key_Space && event->modifiers() == Qt::NoModifier
+            && selectionModel() && toggleRows)
+        {
+            const QModelIndexList selected = selectionModel()->selectedRows();
+            if (!selected.isEmpty())
+            {
+                const bool checked =
+                    selected.first().data(Qt::CheckStateRole).toInt() == Qt::Checked;
+                toggleRows(rowsOf(selected), !checked);
+                event->accept();
+                return;
+            }
+        }
+        QTableView::keyPressEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        m_pressRow = -1;
+        if (event->button() == Qt::LeftButton)
+        {
+            const QModelIndex index = indexAt(event->position().toPoint());
+            if (index.isValid())
+            {
+                m_pressRow = index.row();
+                m_pressColumn = index.column();
+                m_pressPos = event->position().toPoint();
+            }
+        }
+        QTableView::mousePressEvent(event);
+
+        if (event->button() != Qt::LeftButton || !selectionModel())
+            return;
+        const QModelIndex index = indexAt(event->position().toPoint());
+        if (!index.isValid())
+            return;
+        if ((event->modifiers() & Qt::ShiftModifier) && m_anchorRow >= 0)
+        {
+            // Extend from our own anchor, not the one the base class just reset.
+            const auto flags = (event->modifiers() & Qt::ControlModifier)
+                ? QItemSelectionModel::Select
+                : QItemSelectionModel::ClearAndSelect;
+            selectRange(m_anchorRow, index.row(), flags);
+            selectionModel()->setCurrentIndex(index, QItemSelectionModel::NoUpdate);
+        }
+        else
+        {
+            m_anchorRow = index.row();
+        }
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        const QModelIndex index = indexAt(event->position().toPoint());
+        // A click, not the end of a drag: same cell as the press, and inside the
+        // drag threshold. Dragging over the table selects rows and must never
+        // toggle their checkboxes.
+        const bool click = event->button() == Qt::LeftButton && toggleRows && index.isValid()
+            && index.column() == 0 && index.row() == m_pressRow
+            && index.column() == m_pressColumn
+            && (event->position().toPoint() - m_pressPos).manhattanLength()
+                   <= QApplication::startDragDistance();
+        // Read the target rows and the current state before the base class runs:
+        // releasing a click inside a multi-row selection collapses that selection
+        // to the clicked row.
+        QList<int> group;
+        if (click && selectionModel()->isRowSelected(index.row(), QModelIndex()))
+            group = rowsOf(selectionModel()->selectedRows());
+        const bool checked = click && index.data(Qt::CheckStateRole).toInt() == Qt::Checked;
+        const int row = index.isValid() ? index.row() : -1;
+
+        QTableView::mouseReleaseEvent(event);
+
+        if (!click)
+            return;
+        const bool wholeGroup = !(event->modifiers() & Qt::ControlModifier) && group.size() > 1;
+        // Put the range back: release collapsed it to the clicked row, but the
+        // checkbox toggled the whole range and the selection should show that.
+        if (wholeGroup)
+            selectRows(group);
+        toggleRows(wholeGroup ? group : QList<int>{row}, !checked);
+    }
+
+private:
+    static QList<int> rowsOf(const QModelIndexList& indexes)
+    {
+        QList<int> rows;
+        rows.reserve(indexes.size());
+        for (const QModelIndex& index : indexes)
+            rows << index.row();
+        return rows;
+    }
+
+    void selectRange(int from, int to, QItemSelectionModel::SelectionFlags flags)
+    {
+        QAbstractItemModel* m = model();
+        if (!m)
+            return;
+        const int first = std::min(from, to);
+        const int last = std::max(from, to);
+        const QItemSelection range(m->index(first, 0), m->index(last, m->columnCount() - 1));
+        selectionModel()->select(range, flags | QItemSelectionModel::Rows);
+    }
+
+    void selectRows(const QList<int>& rows)
+    {
+        QAbstractItemModel* m = model();
+        if (!m || !selectionModel())
+            return;
+        for (const int row : rows)
+        {
+            const QItemSelection one(m->index(row, 0), m->index(row, m->columnCount() - 1));
+            selectionModel()->select(one, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        }
+    }
+
+    QString rowId(const QModelIndex& index) const
+    {
+        return index.isValid() ? index.data(rename_qml::PreviewModel::IdRole).toString()
+                               : QString();
+    }
+
+    void RememberPlace()
+    {
+        QAbstractItemModel* m = model();
+        m_placeId = rowId(currentIndex());
+        m_placeSelected.clear();
+        if (m && selectionModel())
+        {
+            for (const QModelIndex& index : selectionModel()->selectedRows())
+                m_placeSelected << rowId(index);
+        }
+        m_placeScroll = verticalScrollBar() ? verticalScrollBar()->value() : 0;
+        m_placeValid = true;
+    }
+
+    void RestorePlace()
+    {
+        if (!m_placeValid)
+            return;
+        m_placeValid = false;
+        QAbstractItemModel* m = model();
+        if (!m || !selectionModel())
+            return;
+
+        selectionModel()->clearSelection();
+        int restored = 0;
+        for (const QString& id : m_placeSelected)
+        {
+            for (int row = 0; row < m->rowCount(); ++row)
+            {
+                const QModelIndex index = m->index(row, 0);
+                if (rowId(index) == id)
+                {
+                    const QItemSelection one(index, m->index(row, m->columnCount() - 1));
+                    selectionModel()->select(one, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+                    ++restored;
+                    break;
+                }
+            }
+        }
+
+        int currentRow = -1;
+        for (int row = 0; row < m->rowCount() && !m_placeId.isEmpty(); ++row)
+        {
+            if (rowId(m->index(row, 0)) == m_placeId)
+            {
+                currentRow = row;
+                break;
+            }
+        }
+        // Another folder has none of the old ids; the new list starts at the top
+        // rather than at an offset that meant nothing in it.
+        if (currentRow < 0 && restored == 0)
+            return;
+
+        if (currentRow >= 0)
+            selectionModel()->setCurrentIndex(m->index(currentRow, 0),
+                                              QItemSelectionModel::NoUpdate);
+
+        if (verticalScrollBar())
+            verticalScrollBar()->setValue(qMin(m_placeScroll, verticalScrollBar()->maximum()));
+        // Only nudge the scrollbar if restoring the place left the current row
+        // off-screen (fewer rows now, so the saved offset may not reach it).
+        if (currentRow >= 0)
+            scrollTo(m->index(currentRow, 0), QAbstractItemView::EnsureVisible);
+    }
+
+    int m_pressRow = -1;
+    int m_pressColumn = -1;
+    QPoint m_pressPos;
+    int m_anchorRow = -1;
+    QMetaObject::Connection m_aboutToReset;
+    QMetaObject::Connection m_reset;
+    QString m_placeId;
+    QStringList m_placeSelected;
+    int m_placeScroll = 0;
+    bool m_placeValid = false;
 };
 
 } // namespace
@@ -829,6 +1066,7 @@ void Window::BuildUi()
     headerLayout->setSpacing(0);
 
     m_selectAll = new CheckBox(m_theme, header);
+    m_selectAll->setObjectName(QStringLiteral("selectAll"));
     m_selectAll->setFixedWidth(24);
     m_selectAll->setToolTip(T("全选", "Select all"));
     headerLayout->addWidget(m_selectAll);
@@ -862,13 +1100,27 @@ void Window::BuildUi()
     rightLayout->addWidget(Divider(Qt::Horizontal, right));
 
     m_tableStack = new QStackedWidget(right);
-    m_table = new QTableView(m_tableStack);
+    m_table = new PreviewTable(m_tableStack);
     m_table->setModel(m_bridge->previewModel());
     m_table->setShowGrid(false);
     m_table->setWordWrap(false);
     m_table->setTextElideMode(Qt::ElideMiddle);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_table->setSelectionMode(QAbstractItemView::SingleSelection);
+    // Rows are a range-selectable list: the way to rename 40 files out of 400 is
+    // to select them together, not to click 40 checkboxes.
+    m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    static_cast<PreviewTable*>(m_table)->toggleRows = [this](const QList<int>& rows, bool checked) {
+        QAbstractItemModel* model = m_bridge->previewModel();
+        QStringList ids;
+        ids.reserve(rows.size());
+        for (const int row : rows)
+        {
+            const QModelIndex index = model->index(row, 0);
+            if (index.isValid())
+                ids << index.data(rename_qml::PreviewModel::IdRole).toString();
+        }
+        m_bridge->setRowsSelected(ids, checked);
+    };
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_table->setAlternatingRowColors(false);
     m_table->setFocusPolicy(Qt::StrongFocus);
@@ -883,6 +1135,8 @@ void Window::BuildUi()
     m_table->setItemDelegateForColumn(0, new CheckDelegate(m_theme, m_table));
     m_table->setItemDelegateForColumn(1, new OriginalDelegate(m_theme, m_table));
     m_table->setItemDelegateForColumn(2, new TargetDelegate(m_theme, m_table));
+    m_table->setToolTip(T("拖动、Shift 或 Ctrl 点击选择多行；空格或点段内任一复选框切换整段",
+                          "Drag, Shift-click or Ctrl-click to select rows; Space or a checkbox in the range toggles them"));
     m_tableStack->addWidget(m_table);
 
     m_empty = new QLabel(m_tableStack);
@@ -988,6 +1242,7 @@ void Window::BuildUi()
         "已选：只显示当前勾选的条目。\n"
         "可改：显示没有错误、且目标名称不同的条目。\n"
         "要改：显示已选且可以执行重命名的条目。\n\n"
+        "文件列表：拖动、Shift 或 Ctrl 点击选中一段，空格切换这些行的勾选；点一行的复选框也可以。\n\n"
         "文本模式中的 Vim：开启后，j/k 移动行，h/l 移动字符，dd 标记待删除，u 恢复。\n"
         "待删除行会保留在列表中，并以淡红背景、删除线和状态列提示。\n\n"
         "Ctrl+Q：列选择；j/k 扩展行，I 在块首插入，A 在块尾插入，r 替换块内字符，Esc 将输入扩散到其他选中行。\n"
@@ -1004,6 +1259,7 @@ void Window::BuildUi()
         "Selected: rows currently checked.\n"
         "Applicable: rows without errors whose target name changes.\n"
         "To rename: selected rows that can be executed.\n\n"
+        "File list: drag, or Shift/Ctrl-click, to select a range, and press Space to toggle those rows' checkboxes; clicking one row's checkbox works too.\n\n"
         "Vim in Text mode: when enabled, j/k move between rows, h/l move by character, dd marks a row for deletion, and u restores it.\n"
         "Pending deletes stay in the list with a pale red background, strike-through text, and an explicit status.\n\n"
         "Ctrl+Q: select a block; j/k extend rows, I inserts before it, A appends after it, r replaces the characters inside it, Esc repeats the insertion across selected rows.\n"
@@ -1803,8 +2059,11 @@ void Window::RefreshAll()
     SyncPath();
     SyncTextEditor();
     RefreshVim();
-    // Rows are rebuilt on every buffer change; keep the highlighted row in step.
-    HighlightPreviewRow(m_vimLine);
+    // Rows are rebuilt on every buffer change. Re-asserting the vim cursor's row
+    // on every republish would drag the table off whatever row the user just
+    // clicked, so only a real cursor move moves the highlight.
+    if (m_vimLine != m_appliedVimLine)
+        HighlightPreviewRow(m_vimLine);
 }
 
 void Window::HighlightPreviewRow(int line)
@@ -1842,6 +2101,7 @@ void Window::HighlightPreviewRow(int line)
             m_table->selectionModel()->setCurrentIndex(
                 index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
             m_table->scrollTo(index, QAbstractItemView::EnsureVisible);
+            m_appliedVimLine = line;
             return;
         }
     }
@@ -1904,6 +2164,8 @@ void Window::Retranslate()
 void Window::RefreshMode()
 {
     const bool text = m_bridge->mode() == QStringLiteral("text");
+    if (!text)
+        m_appliedVimLine = -1;   // entering text mode highlights the cursor row once
     if (m_editorTabs)
     {
         QSignalBlocker blocker(m_editorTabs);

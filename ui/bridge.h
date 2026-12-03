@@ -19,6 +19,7 @@
 #include <QFont>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QAbstractListModel>
@@ -254,6 +255,10 @@ public:
     Q_INVOKABLE bool forceSwitchMode(const QString& mode);
     Q_INVOKABLE void setFilter(const QString& filter);
     Q_INVOKABLE void toggleRow(const QString& id, bool selected);
+    // The same toggle for a whole range: a shift/drag selection, or one click on a
+    // checkbox inside it. The presenter takes every id first and the table is
+    // republished once, so a range of N rows costs one repaint, not N.
+    Q_INVOKABLE void setRowsSelected(const QStringList& ids, bool selected);
     // Text/list Vim delete: remove the entry anchor from the buffer so the
     // shared oil plan renders it as pending delete. It is not executed until
     // the ordinary confirmation step.

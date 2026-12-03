@@ -114,6 +114,9 @@ public:
 
     // Selection and filtering.
     void SetRowSelected(const std::string& id, bool selected);
+    // Every id in one pass: the range toggle and the select-all box would be
+    // quadratic otherwise, since each per-row call rebuilds the row list.
+    void SetRowsSelected(const std::vector<std::string>& ids, bool selected);
     bool RestorePendingDelete(const std::string& id);
     // Undo one row's buffer edit: its name goes back to the on-disk name and its
     // "d" mark is cleared. Cheaper and more predictable than vim's own undo, which

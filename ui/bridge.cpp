@@ -37,6 +37,17 @@ QString StatusText(rename_core::Status status)
     return QString::fromLatin1(rename_core::StatusId(status).data());
 }
 
+// Two rows paint the same way: every field the table reads. A selection toggle
+// rebuilds the whole row list from the presenter, so this is what lets the model
+// tell "nothing changed" from "repaint everything".
+bool SameRow(const rename_ui::Row& a, const rename_ui::Row& b)
+{
+    return a.id == b.id && a.originalLeaf == b.originalLeaf && a.targetLeaf == b.targetLeaf
+        && a.parent == b.parent && a.status == b.status && a.action == b.action
+        && a.selected == b.selected && a.isFolder == b.isFolder && a.depth == b.depth
+        && a.pendingDelete == b.pendingDelete && a.note == b.note;
+}
+
 QColor LookColor(const QVariantMap& look, const char* key, const QColor& fallback)
 {
     const auto it = look.constFind(QString::fromLatin1(key));
@@ -264,6 +275,49 @@ QHash<int, QByteArray> PreviewModel::roleNames() const
 
 void PreviewModel::setRows(const std::vector<rename_ui::Row>& rows)
 {
+    // A checkbox click, or a keystroke in a rule field, republishes the whole list
+    // through the presenter. Resetting the model for that would drop the view's
+    // scroll position and its current row (QTableView jumps to the top on a
+    // reset), so while the ids still line up this is an in-place update of just
+    // the rows that changed.
+    if (rows.size() == m_rows.size())
+    {
+        bool sameIds = true;
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            if (rows[i].id != m_rows[i].id)
+            {
+                sameIds = false;
+                break;
+            }
+        }
+        if (sameIds)
+        {
+            // One dataChanged per contiguous run of changed rows. Emitting per row
+            // meant 800 viewport updates for one select-all click, which is what
+            // made the window crawl on a large folder.
+            std::vector<std::pair<int, int>> runs;
+            int runStart = -1;
+            for (std::size_t i = 0; i < rows.size(); ++i)
+            {
+                const bool changed = !SameRow(m_rows[i], rows[i]);
+                if (changed && runStart < 0)
+                    runStart = static_cast<int>(i);
+                else if (!changed && runStart >= 0)
+                {
+                    runs.emplace_back(runStart, static_cast<int>(i) - 1);
+                    runStart = -1;
+                }
+            }
+            if (runStart >= 0)
+                runs.emplace_back(runStart, static_cast<int>(rows.size()) - 1);
+
+            m_rows = rows;
+            for (const auto& [first, last] : runs)
+                emit dataChanged(index(first, 0), index(last, columnCount() - 1));
+            return;
+        }
+    }
     beginResetModel();
     m_rows = rows;
     endResetModel();
@@ -832,6 +886,22 @@ void Bridge::toggleRow(const QString& id, bool selected)
 {
     m_presenter.SetRowSelected(id.toStdString(), selected);
     PublishRows();
+    emit countsChanged();
+    emit changed();
+}
+
+void Bridge::setRowsSelected(const QStringList& ids, bool selected)
+{
+    if (ids.isEmpty())
+        return;
+    std::vector<std::string> wanted;
+    wanted.reserve(static_cast<std::size_t>(ids.size()));
+    for (const QString& id : ids)
+        wanted.push_back(id.toStdString());
+    m_presenter.SetRowsSelected(wanted, selected);
+    PublishRows();
+    // In text mode the state letter of every row mirrors the checkbox, so the
+    // buffer has to be republished too (SyncTextEditor reads it through changed()).
     emit countsChanged();
     emit changed();
 }
